@@ -1,0 +1,894 @@
+"""
+NSE Combined Stock Scanner
+===========================
+CAR Signal → SMA Filter → Volume Filter — all in ONE script
+
+Logic:
+  Step 1: CAR Signal  — 52W high date → cumulative avg → last 10 strictly increasing
+  Step 2: SMA Filter  — Price > SMA50 > SMA100 > SMA200, within 10% of SMA200
+  Step 3: Volume Filter — Today's volume > 20-day average volume
+
+Input:  stocks.txt  (one NSE symbol per line, no .NS needed)
+Output: NSE_Scanner_Report.xlsx  (5 sheets)
+        + Google Sheets update (optional)
+
+Install: pip install yfinance pandas openpyxl gspread google-auth
+"""
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import os, time, warnings, tempfile
+from datetime import date, timedelta
+
+warnings.filterwarnings("ignore")
+
+# ── Fix yfinance SQLite cache ─────────────────────────────────────────────────
+_cache_dir = tempfile.mkdtemp(prefix="yf_cache_")
+try:
+    yf.set_tz_cache_location(_cache_dir)
+except Exception:
+    pass
+
+# ── CONFIG ────────────────────────────────────────────────────────────────────
+STOCKS_FILE   = "stocks.txt"
+OUTPUT_FILE   = "NSE_Scanner_Report.xlsx"
+DELAY         = 0.8          # seconds between stocks
+MAX_RETRIES   = 3
+SMA_MAX_ABOVE = 1.10         # price must be <= SMA200 x 1.10
+
+# Google Sheets (optional — leave blank to skip)
+SPREADSHEET_ID = ""          # paste your Google Sheet ID here
+GOOGLE_CREDS   = "google_credentials.json"
+
+# ── Colour Palette ────────────────────────────────────────────────────────────
+NAVY      = "1B2A4A"
+TEAL      = "0D7377"
+DGREEN    = "1A6B3C"
+DRED      = "C62828"
+MID_BLUE  = "2E75B6"
+WHITE     = "FFFFFF"
+LGREY     = "F5F5F5"
+LGREEN    = "C8F5D8"
+LRED      = "FDDEDE"
+LYELLOW   = "FFF9C4"
+LPURPLE   = "EDE7F6"
+GOLD_BG   = "FFEB9C"
+STAR_BG   = "C6EFCE"
+
+TODAY = date.today()
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_stocks():
+    if os.path.exists(STOCKS_FILE):
+        with open(STOCKS_FILE) as f:
+            stocks = [l.strip().upper() for l in f if l.strip()]
+        print(f"Loaded {len(stocks)} stocks from {STOCKS_FILE}")
+        return stocks
+    demo = ["RELIANCE","TCS","INFY","HDFCBANK","ICICIBANK",
+            "WIPRO","HINDUNILVR","ITC","SBIN","BAJFINANCE"]
+    print(f"'{STOCKS_FILE}' not found — using {len(demo)} demo stocks.")
+    return demo
+
+
+def nse_ticker(symbol):
+    s = symbol.upper()
+    if s.endswith(".NS") or s.endswith(".BO"):
+        return s
+    return s + ".NS"
+
+
+def fetch_history(symbol, days=420):
+    ticker = nse_ticker(symbol)
+    end    = TODAY
+    start  = end - timedelta(days=days)
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            t    = yf.Ticker(ticker)
+            data = t.history(start=str(start), end=str(end + timedelta(days=1)),
+                             auto_adjust=True, actions=False)
+            if data is None or data.empty:
+                return None
+            if isinstance(data.columns, pd.MultiIndex):
+                data.columns = data.columns.get_level_values(0)
+            return data
+        except Exception as e:
+            if attempt < MAX_RETRIES:
+                time.sleep(3)
+            else:
+                return None
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  STEP 1: CAR SIGNAL
+# ─────────────────────────────────────────────────────────────────────────────
+
+def get_52w_high_date(hist):
+    if hist is None or hist.empty:
+        return None
+    idx = hist["Close"].idxmax()
+    return idx.date() if idx is not None else None
+
+
+def cumulative_averages(series):
+    values = series.dropna().tolist()
+    avgs, total = [], 0.0
+    for i, v in enumerate(values, 1):
+        total += v
+        avgs.append(total / i)
+    return avgs
+
+
+def is_strictly_increasing(seq):
+    return all(seq[i] < seq[i + 1] for i in range(len(seq) - 1))
+
+
+def check_car_signal(hist):
+    """Returns (True, high_date, last10_avgs) or (False, None, None)"""
+    high_date = get_52w_high_date(hist)
+    if high_date is None:
+        return False, None, None
+
+    closes_from_high = hist.loc[hist.index.date >= high_date, "Close"]
+    if len(closes_from_high) < 10:
+        return False, high_date, None
+
+    cum_avgs = cumulative_averages(closes_from_high)
+    if len(cum_avgs) < 10:
+        return False, high_date, None
+
+    last10 = cum_avgs[-10:]
+    if is_strictly_increasing(last10):
+        return True, high_date, last10
+    return False, high_date, None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  STEP 2: SMA FILTER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def check_sma(hist):
+    """Returns dict with SMA values and pass/fail"""
+    closes = hist["Close"].dropna()
+    if len(closes) < 50:
+        return None
+
+    curr   = round(float(closes.iloc[-1]), 2)
+    sma50  = round(float(closes.tail(50).mean()),  2) if len(closes) >= 50  else None
+    sma100 = round(float(closes.tail(100).mean()), 2) if len(closes) >= 100 else None
+    sma200 = round(float(closes.tail(200).mean()), 2) if len(closes) >= 200 else None
+
+    def pct(price, sma):
+        if sma and sma > 0:
+            return round((price - sma) / sma * 100, 2)
+        return None
+
+    above50  = sma50  is not None and curr > sma50
+    above100 = sma100 is not None and curr > sma100
+    above200 = sma200 is not None and curr > sma200
+    within10 = sma200 is not None and curr <= sma200 * SMA_MAX_ABOVE
+    sweet    = above50 and above100 and above200 and within10
+
+    diff200 = pct(curr, sma200)
+    if sweet:
+        sma_grade = "STRONG" if (diff200 is not None and diff200 <= 5) else "GOOD"
+    elif above200 and not within10:
+        sma_grade = "OVERBOUGHT"
+    elif above100:
+        sma_grade = "BELOW 200 SMA"
+    elif above50:
+        sma_grade = "BELOW 100 SMA"
+    else:
+        sma_grade = "BELOW ALL SMAs"
+
+    return {
+        "Current Price": curr,
+        "SMA 50":        sma50,
+        "SMA 100":       sma100,
+        "SMA 200":       sma200,
+        "% vs SMA 200":  diff200,
+        "% vs SMA 50":   pct(curr, sma50),
+        "% vs SMA 100":  pct(curr, sma100),
+        "Above 50 SMA":  "YES" if above50  else "NO",
+        "Above 100 SMA": "YES" if above100 else "NO",
+        "Above 200 SMA": "YES" if above200 else "NO",
+        "Within 10%":    "YES" if (within10 and above200) else "NO",
+        "SMA Pass":      "YES" if sweet else "NO",
+        "SMA Grade":     sma_grade,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  STEP 3: VOLUME FILTER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def check_volume(hist):
+    """Returns dict with volume analysis"""
+    if "Volume" not in hist.columns:
+        return {"Volume Today": None, "Avg Volume 20D": None,
+                "Volume Ratio": None, "Volume Pass": "NO", "Volume Grade": "NO DATA"}
+
+    volume = hist["Volume"].dropna()
+    if len(volume) < 5:
+        return {"Volume Today": None, "Avg Volume 20D": None,
+                "Volume Ratio": None, "Volume Pass": "NO", "Volume Grade": "NO DATA"}
+
+    today_vol  = int(volume.iloc[-1])
+    avg20      = int(volume.tail(20).mean()) if len(volume) >= 20 else int(volume.mean())
+    ratio      = round(today_vol / avg20, 2) if avg20 > 0 else 0.0
+    vol_pass   = ratio >= 1.0      # today's volume >= 20D average
+
+    if ratio >= 2.0:
+        vol_grade = "STRONG SURGE (2x+)"
+    elif ratio >= 1.5:
+        vol_grade = "GOOD SURGE (1.5x)"
+    elif ratio >= 1.0:
+        vol_grade = "ABOVE AVERAGE"
+    elif ratio >= 0.7:
+        vol_grade = "BELOW AVERAGE"
+    else:
+        vol_grade = "VERY LOW"
+
+    return {
+        "Volume Today":   today_vol,
+        "Avg Volume 20D": avg20,
+        "Volume Ratio":   ratio,
+        "Volume Pass":    "YES" if vol_pass else "NO",
+        "Volume Grade":   vol_grade,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  MAIN SCANNER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def scan_all(stocks):
+    results  = []
+    total    = len(stocks)
+
+    print(f"\n{'='*65}")
+    print(f"  NSE COMBINED SCANNER  |  {TODAY}  |  {total} stocks")
+    print(f"{'='*65}")
+    print(f"  Step 1: CAR Signal  →  Step 2: SMA Filter  →  Step 3: Volume")
+    print(f"{'='*65}\n")
+
+    for i, symbol in enumerate(stocks, 1):
+        print(f"  [{i:>3}/{total}] {symbol:<16}", end="", flush=True)
+
+        hist = fetch_history(symbol, days=420)
+
+        if hist is None or hist.empty or len(hist) < 11:
+            print("SKIP — no data")
+            time.sleep(DELAY)
+            continue
+
+        # ── Step 1: CAR ───────────────────────────────────────────────────
+        car_pass, high_date, last10 = check_car_signal(hist)
+
+        if not car_pass:
+            print("✗ CAR")
+            time.sleep(DELAY)
+            continue
+
+        # ── Step 2: SMA ───────────────────────────────────────────────────
+        sma = check_sma(hist)
+        if sma is None:
+            print("✓ CAR  |  ✗ SMA (no data)")
+            time.sleep(DELAY)
+            continue
+
+        sma_pass = sma["SMA Pass"] == "YES"
+
+        # ── Step 3: Volume ────────────────────────────────────────────────
+        vol = check_volume(hist)
+        vol_pass = vol["Volume Pass"] == "YES"
+
+        # ── All 3 pass? ───────────────────────────────────────────────────
+        all_pass = car_pass and sma_pass and vol_pass
+
+        status = ("✓ CAR  |  ✓ SMA  |  ✓ VOL  →  BUY SIGNAL"
+                  if all_pass else
+                  f"✓ CAR  |  {'✓' if sma_pass else '✗'} SMA  |  "
+                  f"{'✓' if vol_pass else '✗'} VOL")
+        print(status)
+
+        # ── Determine signal label ────────────────────────────────────────
+        if all_pass:
+            if sma["SMA Grade"] == "STRONG" and vol["Volume Ratio"] >= 1.5:
+                signal = "STRONG BUY"
+            elif sma["SMA Grade"] in ("STRONG","GOOD"):
+                signal = "BUY"
+            else:
+                signal = "WATCH"
+        else:
+            signal = "CAR ONLY"
+
+        record = {
+            "Symbol":          symbol,
+            "Signal Date":     str(TODAY),
+            "52W High Date":   str(high_date),
+            "Signal":          signal,
+            # SMA
+            "Current Price":   sma["Current Price"],
+            "SMA 50":          sma["SMA 50"],
+            "SMA 100":         sma["SMA 100"],
+            "SMA 200":         sma["SMA 200"],
+            "% vs SMA 200":    sma["% vs SMA 200"],
+            "Above 50 SMA":    sma["Above 50 SMA"],
+            "Above 100 SMA":   sma["Above 100 SMA"],
+            "Above 200 SMA":   sma["Above 200 SMA"],
+            "Within 10% SMA200": sma["Within 10%"],
+            "SMA Pass":        sma["SMA Pass"],
+            "SMA Grade":       sma["SMA Grade"],
+            # Volume
+            "Volume Today":    vol["Volume Today"],
+            "Avg Volume 20D":  vol["Avg Volume 20D"],
+            "Volume Ratio":    vol["Volume Ratio"],
+            "Volume Pass":     vol["Volume Pass"],
+            "Volume Grade":    vol["Volume Grade"],
+            # CAR last 10
+            "CAR Day 1":  round(last10[0], 2),
+            "CAR Day 2":  round(last10[1], 2),
+            "CAR Day 3":  round(last10[2], 2),
+            "CAR Day 4":  round(last10[3], 2),
+            "CAR Day 5":  round(last10[4], 2),
+            "CAR Day 6":  round(last10[5], 2),
+            "CAR Day 7":  round(last10[6], 2),
+            "CAR Day 8":  round(last10[7], 2),
+            "CAR Day 9":  round(last10[8], 2),
+            "CAR Day 10": round(last10[9], 2),
+        }
+        results.append(record)
+        time.sleep(DELAY)
+
+    df = pd.DataFrame(results) if results else pd.DataFrame()
+    return df
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  EXCEL FORMATTING
+# ─────────────────────────────────────────────────────────────────────────────
+
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+def mf(hex_c): return PatternFill("solid", fgColor=hex_c)
+def mfont(bold=False, color="000000", size=10):
+    return Font(bold=bold, color=color, size=size, name="Arial")
+def mborder():
+    t = Side(style="thin", color="CCCCCC")
+    return Border(left=t, right=t, top=t, bottom=t)
+def mctr(): return Alignment(horizontal="center", vertical="center", wrap_text=True)
+def mlft(): return Alignment(horizontal="left",   vertical="center", wrap_text=True)
+
+
+def style_header(cell, bg=NAVY):
+    cell.fill = mf(bg); cell.font = mfont(bold=True, color=WHITE, size=10)
+    cell.alignment = mctr(); cell.border = mborder()
+
+
+def style_data(cell, bg=WHITE, bold=False, color="000000", align=None):
+    cell.fill = mf(bg); cell.font = mfont(bold=bold, color=color, size=10)
+    cell.alignment = align if align else mctr(); cell.border = mborder()
+
+
+def write_sheet(ws, df, cols, hdr_bg=NAVY, title_text=""):
+    n = len(cols)
+
+    # Title row
+    ws.merge_cells(f"A1:{get_column_letter(n)}1")
+    ws["A1"].value = title_text
+    ws["A1"].fill  = mf(hdr_bg)
+    ws["A1"].font  = Font(bold=True, color=WHITE, size=13, name="Arial")
+    ws["A1"].alignment = mctr()
+    ws.row_dimensions[1].height = 36
+
+    # Header row
+    for ci, cn in enumerate(cols, 1):
+        cell = ws.cell(2, ci, value=cn)
+        style_header(cell, bg=hdr_bg)
+    ws.row_dimensions[2].height = 28
+
+    # Data rows
+    for ri, (_, row) in enumerate(df[cols].iterrows(), 3):
+        ws.row_dimensions[ri].height = 18
+        row_bg = LGREY if ri % 2 == 0 else WHITE
+
+        for ci, cn in enumerate(cols, 1):
+            val  = row.get(cn, None)
+            cell = ws.cell(ri, ci, value=val)
+
+            # Special column styling
+            if cn == "Signal":
+                if str(val) == "STRONG BUY":
+                    style_data(cell, bg=DGREEN, bold=True, color=WHITE)
+                elif str(val) == "BUY":
+                    style_data(cell, bg=LGREEN, bold=True, color=DGREEN)
+                elif str(val) == "WATCH":
+                    style_data(cell, bg=LYELLOW, bold=True, color="7F6000")
+                else:
+                    style_data(cell, bg=LGREY, color="757575")
+
+            elif cn == "SMA Grade":
+                if "STRONG" in str(val):
+                    style_data(cell, bg=STAR_BG, bold=True, color=DGREEN)
+                elif "GOOD" in str(val):
+                    style_data(cell, bg=GOLD_BG, bold=True, color="7F6000")
+                elif "OVERBOUGHT" in str(val):
+                    style_data(cell, bg="FCE4D6", color="833C00")
+                else:
+                    style_data(cell, bg=LRED, color=DRED)
+
+            elif cn in ("SMA Pass", "Volume Pass"):
+                if str(val) == "YES":
+                    style_data(cell, bg=LGREEN, bold=True, color=DGREEN)
+                else:
+                    style_data(cell, bg=LRED, color=DRED)
+
+            elif cn in ("Above 50 SMA","Above 100 SMA","Above 200 SMA","Within 10% SMA200"):
+                if str(val) == "YES":
+                    style_data(cell, bg=LGREEN, color=DGREEN)
+                else:
+                    style_data(cell, bg=LRED, color=DRED)
+
+            elif cn == "% vs SMA 200":
+                try:
+                    v = float(val)
+                    bg = (STAR_BG if 0 < v <= 5 else
+                          GOLD_BG if 0 < v <= 10 else
+                          "FCE4D6" if v > 10 else LRED)
+                    style_data(cell, bg=bg, bold=True,
+                               color=DGREEN if v > 0 else DRED)
+                except: style_data(cell, bg=row_bg)
+
+            elif cn == "Volume Grade":
+                if "STRONG" in str(val):
+                    style_data(cell, bg=STAR_BG, bold=True, color=DGREEN)
+                elif "GOOD" in str(val):
+                    style_data(cell, bg=GOLD_BG, color="7F6000")
+                elif "ABOVE" in str(val):
+                    style_data(cell, bg=LGREEN, color=DGREEN)
+                else:
+                    style_data(cell, bg=LRED, color=DRED)
+
+            elif cn == "Volume Ratio":
+                try:
+                    v = float(val)
+                    bg = STAR_BG if v >= 2 else GOLD_BG if v >= 1.5 else LGREEN if v >= 1 else LRED
+                    style_data(cell, bg=bg, bold=(v >= 1.5))
+                except: style_data(cell, bg=row_bg)
+
+            elif cn == "Current Price":
+                style_data(cell, bg=row_bg, bold=True, color=NAVY)
+
+            elif cn in ("SMA 50","SMA 100","SMA 200"):
+                style_data(cell, bg=row_bg, color=MID_BLUE)
+
+            elif cn == "Symbol":
+                style_data(cell, bg=row_bg, bold=True, color=NAVY, align=mlft())
+
+            elif cn.startswith("CAR Day"):
+                style_data(cell, bg="F2F9EE")
+
+            else:
+                style_data(cell, bg=row_bg)
+
+    ws.freeze_panes = "A3"
+
+    # Column widths
+    widths = {
+        "Symbol": 14, "Signal Date": 12, "52W High Date": 13, "Signal": 14,
+        "Current Price": 13, "SMA 50": 10, "SMA 100": 10, "SMA 200": 11,
+        "% vs SMA 200": 12, "% vs SMA 50": 11, "% vs SMA 100": 12,
+        "Above 50 SMA": 11, "Above 100 SMA": 12, "Above 200 SMA": 12,
+        "Within 10% SMA200": 13, "SMA Pass": 9, "SMA Grade": 26,
+        "Volume Today": 13, "Avg Volume 20D": 14, "Volume Ratio": 12,
+        "Volume Pass": 10, "Volume Grade": 22,
+    }
+    for ci, cn in enumerate(cols, 1):
+        w = widths.get(cn, 11)
+        ws.column_dimensions[get_column_letter(ci)].width = w
+
+
+def build_excel(df):
+    wb = Workbook()
+
+    # Split into groups
+    buy_df   = df[df["Signal"].isin(["STRONG BUY","BUY"])].copy()
+    watch_df = df[df["Signal"] == "WATCH"].copy()
+    all_df   = df.copy()
+
+    # Sort buy by SMA grade then volume ratio
+    if not buy_df.empty:
+        grade_order = {"STRONG": 0, "GOOD": 1}
+        buy_df["_g"] = buy_df["SMA Grade"].apply(
+            lambda x: 0 if "STRONG" in str(x) else 1 if "GOOD" in str(x) else 2)
+        buy_df = buy_df.sort_values(["_g","Volume Ratio"], ascending=[True,False])
+        buy_df.drop(columns=["_g"], inplace=True)
+        buy_df.insert(0, "Rank", range(1, len(buy_df)+1))
+
+    # Column sets
+    main_cols = [
+        "Rank","Symbol","Signal","Current Price",
+        "SMA 50","SMA 100","SMA 200","% vs SMA 200",
+        "SMA Grade","Volume Today","Avg Volume 20D",
+        "Volume Ratio","Volume Grade","Signal Date","52W High Date",
+    ]
+    main_cols = [c for c in main_cols if c in buy_df.columns] if not buy_df.empty else []
+
+    detail_cols = [
+        "Symbol","Signal","Current Price",
+        "SMA 50","SMA 100","SMA 200","% vs SMA 200",
+        "Above 50 SMA","Above 100 SMA","Above 200 SMA","Within 10% SMA200",
+        "SMA Pass","SMA Grade",
+        "Volume Today","Avg Volume 20D","Volume Ratio","Volume Pass","Volume Grade",
+        "52W High Date","Signal Date",
+        "CAR Day 1","CAR Day 2","CAR Day 3","CAR Day 4","CAR Day 5",
+        "CAR Day 6","CAR Day 7","CAR Day 8","CAR Day 9","CAR Day 10",
+    ]
+    detail_cols = [c for c in detail_cols if c in df.columns]
+
+    # ── Sheet 1: BUY SIGNALS (Main) ───────────────────────────────────────
+    ws1 = wb.active; ws1.title = "BUY Signals"
+    if not buy_df.empty:
+        write_sheet(ws1, buy_df, main_cols, hdr_bg=DGREEN,
+                    title_text=f"BUY SIGNALS  |  CAR + SMA + VOLUME  |  "
+                               f"{len(buy_df)} stocks  |  {TODAY}")
+    else:
+        ws1["A1"].value = f"No BUY signals today ({TODAY})"
+
+    # ── Sheet 2: All CAR Signals ──────────────────────────────────────────
+    ws2 = wb.create_sheet("All CAR + SMA + Volume")
+    write_sheet(ws2, all_df, detail_cols, hdr_bg=NAVY,
+                title_text=f"ALL CAR SIGNALS + SMA + VOLUME  |  "
+                           f"Total: {len(all_df)}  Buy: {len(buy_df)}  "
+                           f"Watch: {len(watch_df)}  |  {TODAY}")
+
+    # ── Sheet 3: Watch List ───────────────────────────────────────────────
+    ws3 = wb.create_sheet("Watch List")
+    if not watch_df.empty:
+        watch_detail = [c for c in detail_cols if c in watch_df.columns]
+        write_sheet(ws3, watch_df, watch_detail, hdr_bg=TEAL,
+                    title_text=f"WATCH LIST  |  CAR pass but SMA or Volume weak  |  "
+                               f"{len(watch_df)} stocks  |  {TODAY}")
+    else:
+        ws3["A1"].value = "No Watch stocks today"
+
+    # ── Sheet 4: CAR Day Values ───────────────────────────────────────────
+    ws4 = wb.create_sheet("CAR Values")
+    car_cols = ["Symbol","Signal","Current Price","52W High Date",
+                "CAR Day 1","CAR Day 2","CAR Day 3","CAR Day 4","CAR Day 5",
+                "CAR Day 6","CAR Day 7","CAR Day 8","CAR Day 9","CAR Day 10"]
+    car_cols = [c for c in car_cols if c in df.columns]
+    write_sheet(ws4, df, car_cols, hdr_bg="4A0E8F",
+                title_text=f"CAR VALUES — Last 10 Cumulative Averages  |  {TODAY}")
+
+    # ── Sheet 5: How to Use ───────────────────────────────────────────────
+    ws5 = wb.create_sheet("How to Use")
+    ws5.column_dimensions["A"].width = 26
+    ws5.column_dimensions["B"].width = 60
+
+    ws5.merge_cells("A1:B1")
+    ws5["A1"].value = "HOW TO USE — NSE Combined Scanner"
+    ws5["A1"].fill  = mf(NAVY)
+    ws5["A1"].font  = Font(bold=True, color=WHITE, size=13, name="Arial")
+    ws5["A1"].alignment = mctr()
+    ws5.row_dimensions[1].height = 36
+
+    guide = [
+        ("HOW THE SCANNER WORKS",""),
+        ("Step 1: CAR Signal",  "Finds 52-week high → Computes cumulative avg from that date → If LAST 10 averages are STRICTLY INCREASING → CAR signal confirmed"),
+        ("Step 2: SMA Filter",  "Price > SMA50 AND Price > SMA100 AND Price > SMA200 AND Price <= SMA200 x 1.10 (not overbought)"),
+        ("Step 3: Volume Filter","Today's volume >= 20-day average volume → Confirms institutional interest"),
+        ("Final Signal",        "Only stocks passing ALL 3 steps get a BUY signal"),
+        ("",""),
+        ("SIGNAL MEANINGS",""),
+        ("STRONG BUY",  "CAR + SMA STRONG (0-5% above 200 SMA) + High Volume — BEST picks!"),
+        ("BUY",         "CAR + SMA pass + Volume above average — Good entry"),
+        ("WATCH",       "CAR pass but SMA or Volume weak — monitor, don't buy yet"),
+        ("CAR ONLY",    "CAR signal but SMA and Volume both failed — skip today"),
+        ("",""),
+        ("SMA GRADE MEANINGS",""),
+        ("STRONG",      "0% to 5% above SMA200 — freshest signal, best entry zone"),
+        ("GOOD",        "5% to 10% above SMA200 — good entry, some upside already done"),
+        ("OVERBOUGHT",  ">10% above SMA200 — wait for pullback to SMA200 zone first"),
+        ("BELOW SMAs",  "Price below one or more SMAs — downtrend — avoid"),
+        ("",""),
+        ("VOLUME GRADE MEANINGS",""),
+        ("STRONG SURGE","Today's volume is 2x+ the 20-day average — strong institutional buying"),
+        ("GOOD SURGE",  "Today's volume is 1.5x the 20-day average — good participation"),
+        ("ABOVE AVERAGE","Volume above 20D avg — minimum required to pass filter"),
+        ("BELOW AVERAGE","Volume weak — smart money not buying yet — wait"),
+        ("",""),
+        ("DAILY ROUTINE",""),
+        ("Step 1",  f"After 4 PM IST: python combined_scanner.py"),
+        ("Step 2",  "Open NSE_Scanner_Report.xlsx"),
+        ("Step 3",  "Go to BUY Signals sheet — STRONG BUY at top"),
+        ("Step 4",  "Cross-check with market regime (is Nifty in uptrend?)"),
+        ("Step 5",  "Paper trade first for 2-3 months before real money!"),
+        ("",""),
+        ("STOCKS.TXT FORMAT",""),
+        ("One stock per line","Example: RELIANCE"),
+        ("No .NS needed",    "The script adds .NS automatically"),
+        ("To edit",          "Open stocks.txt in any text editor, add/remove symbols, save"),
+    ]
+
+    for ri, (lbl, val) in enumerate(guide, 2):
+        ws5.row_dimensions[ri].height = 24
+        is_section = (val == "")
+        for ci, v in enumerate([lbl, val], 1):
+            cell = ws5.cell(ri, ci)
+            cell.value  = v if not is_section else (lbl if ci==1 else "")
+            cell.border = mborder()
+            if is_section:
+                cell.fill      = mf(MID_BLUE)
+                cell.font      = Font(bold=True, color=WHITE, name="Arial", size=10)
+                cell.alignment = mlft()
+            else:
+                cell.fill      = mf(LGREY if ri%2==0 else WHITE)
+                cell.font      = Font(bold=(ci==1), name="Arial", size=10,
+                                      color=NAVY if ci==1 else "000000")
+                cell.alignment = mlft()
+
+    wb.save(OUTPUT_FILE)
+    print(f"\n  Saved: {OUTPUT_FILE}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  GOOGLE SHEETS UPDATE (optional)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def update_google_sheets(df):
+    """
+    Updates Google Sheets with today's scan results.
+    Creates a new dated tab each day with 3 sub-sections:
+      Section 1: BUY Signals summary
+      Section 2: All CAR signals with SMA + Volume
+      Section 3: Watch list
+
+    Credentials: GOOGLE_CREDENTIALS_JSON env var (GitHub Secrets)
+                 OR google_credentials.json file (local Mac)
+    Spreadsheet ID: SPREADSHEET_ID env var (GitHub Secrets)
+                    OR SPREADSHEET_ID constant above (local)
+    """
+    # Get Spreadsheet ID — env var takes priority over constant
+    sheet_id = os.environ.get("SPREADSHEET_ID") or SPREADSHEET_ID
+    if not sheet_id:
+        print("  Google Sheets: SPREADSHEET_ID not set — skipping")
+        return
+
+    try:
+        import gspread
+        from google.oauth2.service_account import Credentials
+        import json
+
+        scopes = [
+            "https://spreadsheets.google.com/feeds",
+            "https://www.googleapis.com/auth/drive",
+        ]
+
+        # Load credentials — env var (GitHub) or file (Mac)
+        creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
+        if creds_json:
+            creds = Credentials.from_service_account_info(
+                json.loads(creds_json), scopes=scopes)
+            print("  Google Sheets: using credentials from environment variable")
+        elif os.path.exists(GOOGLE_CREDS):
+            creds = Credentials.from_service_account_file(
+                GOOGLE_CREDS, scopes=scopes)
+            print(f"  Google Sheets: using credentials from {GOOGLE_CREDS}")
+        else:
+            print("  Google Sheets: no credentials found — skipping")
+            return
+
+        gc = gspread.authorize(creds)
+        sh = gc.open_by_key(sheet_id)
+
+        tab_name = str(TODAY)
+
+        # Delete existing tab with same date (for re-runs)
+        try:
+            old = sh.worksheet(tab_name)
+            sh.del_worksheet(old)
+            print(f"  Google Sheets: deleted old tab '{tab_name}'")
+        except Exception:
+            pass
+
+        # Create fresh tab
+        ws = sh.add_worksheet(title=tab_name, rows=1000, cols=35)
+        time.sleep(1)  # avoid API rate limit
+
+        # ── Prepare data groups ───────────────────────────────────────────
+        buy_df   = df[df["Signal"].isin(["STRONG BUY","BUY"])].copy()
+        watch_df = df[df["Signal"] == "WATCH"].copy()
+
+        if not buy_df.empty:
+            buy_df.insert(0, "Rank", range(1, len(buy_df)+1))
+
+        # ── Column sets ───────────────────────────────────────────────────
+        buy_cols = [
+            "Rank","Symbol","Signal","Current Price",
+            "SMA 50","SMA 100","SMA 200","% vs SMA 200",
+            "Above 50 SMA","Above 100 SMA","Above 200 SMA","Within 10% SMA200",
+            "SMA Pass","SMA Grade",
+            "Volume Today","Avg Volume 20D","Volume Ratio","Volume Pass","Volume Grade",
+            "52W High Date","Signal Date",
+        ]
+        buy_cols = [c for c in buy_cols if c in df.columns]
+
+        all_cols = [
+            "Symbol","Signal","Current Price",
+            "SMA 50","SMA 100","SMA 200","% vs SMA 200",
+            "SMA Pass","SMA Grade",
+            "Volume Ratio","Volume Pass","Volume Grade",
+            "52W High Date","Signal Date",
+            "CAR Day 1","CAR Day 2","CAR Day 3","CAR Day 4","CAR Day 5",
+            "CAR Day 6","CAR Day 7","CAR Day 8","CAR Day 9","CAR Day 10",
+        ]
+        all_cols = [c for c in all_cols if c in df.columns]
+
+        # ── Helper: convert df to list of lists ───────────────────────────
+        def df_to_rows(frame, cols):
+            rows = [cols]
+            for _, row in frame[cols].iterrows():
+                rows.append([
+                    str(row[c]) if row[c] is not None and str(row[c]) != "nan"
+                    else "" for c in cols
+                ])
+            return rows
+
+        # ── Write to sheet in sections ────────────────────────────────────
+        current_row = 1
+
+        def write_section(title, data_rows, start_row):
+            """Write a titled section and return next available row."""
+            # Title row
+            ws.update(f"A{start_row}", [[title]])
+            # Format title as bold (best effort via notes since gspread
+            # batch formatting needs extra API calls)
+
+            # Header + data
+            if len(data_rows) > 0:
+                ws.update(f"A{start_row + 1}", data_rows)
+
+            return start_row + len(data_rows) + 3  # +3 = header + gap
+
+        # Section 1: Title banner
+        banner = [[
+            f"NSE COMBINED SCANNER — {TODAY}  |  "
+            f"CAR Signals: {len(df)}  |  "
+            f"BUY: {len(buy_df)}  |  "
+            f"Watch: {len(watch_df)}"
+        ]]
+        ws.update("A1", banner)
+        current_row = 3
+
+        # Section 2: BUY Signals
+        if not buy_df.empty:
+            buy_rows = df_to_rows(buy_df, buy_cols)
+            ws.update(f"A{current_row}", [["=== BUY SIGNALS (CAR + SMA + VOLUME) ==="]])
+            current_row += 1
+            ws.update(f"A{current_row}", buy_rows)
+            current_row += len(buy_rows) + 2
+        else:
+            ws.update(f"A{current_row}", [["=== NO BUY SIGNALS TODAY ==="]])
+            current_row += 3
+
+        time.sleep(1)  # avoid rate limit
+
+        # Section 3: All CAR Signals
+        all_rows = df_to_rows(df, all_cols)
+        ws.update(f"A{current_row}", [["=== ALL CAR SIGNALS WITH SMA + VOLUME ==="]])
+        current_row += 1
+        ws.update(f"A{current_row}", all_rows)
+        current_row += len(all_rows) + 2
+
+        time.sleep(1)
+
+        # Section 4: Watch List
+        if not watch_df.empty:
+            watch_cols = [c for c in all_cols if c in watch_df.columns]
+            watch_rows = df_to_rows(watch_df, watch_cols)
+            ws.update(f"A{current_row}", [["=== WATCH LIST (CAR pass, SMA or Volume weak) ==="]])
+            current_row += 1
+            ws.update(f"A{current_row}", watch_rows)
+
+        # ── Also update a permanent "Latest" tab ─────────────────────────
+        try:
+            try:
+                latest_ws = sh.worksheet("Latest")
+                latest_ws.clear()
+            except Exception:
+                latest_ws = sh.add_worksheet(title="Latest", rows=500, cols=35)
+
+            time.sleep(1)
+            latest_banner = [[
+                f"LATEST SCAN — {TODAY}  |  BUY: {len(buy_df)}  |  "
+                f"Watch: {len(watch_df)}  |  Total CAR: {len(df)}"
+            ]]
+            latest_ws.update("A1", latest_banner)
+            if not buy_df.empty:
+                latest_ws.update("A3", [["=== BUY SIGNALS ==="]])
+                latest_ws.update("A4", df_to_rows(buy_df, buy_cols))
+            else:
+                latest_ws.update("A3", [["No BUY signals on " + str(TODAY)]])
+            print(f"  Google Sheets: 'Latest' tab also updated")
+        except Exception as e:
+            print(f"  Google Sheets: 'Latest' tab update skipped: {e}")
+
+        print(f"  Google Sheets: tab '{tab_name}' written — "
+              f"{len(buy_df)} BUY signals, {len(watch_df)} Watch, "
+              f"{len(df)} total CAR")
+
+    except ImportError:
+        print("  Google Sheets: gspread not installed — pip install gspread google-auth")
+    except Exception as e:
+        print(f"  Google Sheets error: {e}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SUMMARY PRINT
+# ─────────────────────────────────────────────────────────────────────────────
+
+def print_summary(df):
+    buy_df   = df[df["Signal"].isin(["STRONG BUY","BUY"])]
+    watch_df = df[df["Signal"] == "WATCH"]
+
+    print(f"\n{'='*65}")
+    print(f"  SCAN COMPLETE  |  {TODAY}")
+    print(f"{'='*65}")
+    print(f"  CAR signals found  : {len(df)}")
+    print(f"  BUY signals        : {len(buy_df)}  (CAR + SMA + Volume all pass)")
+    print(f"  Watch list         : {len(watch_df)}  (CAR pass, SMA or Volume weak)")
+
+    if not buy_df.empty:
+        print(f"\n  TODAY'S BUY SIGNALS:")
+        print(f"  {'#':<4} {'Symbol':<13} {'Signal':<12} {'Price':>9}  "
+              f"{'%vs200':>7}  {'Vol Ratio':>9}  SMA Grade")
+        print(f"  {'─'*72}")
+        for rank, (_, row) in enumerate(buy_df.iterrows(), 1):
+            sym   = str(row.get("Symbol",""))[:12]
+            sig   = str(row.get("Signal",""))
+            price = row.get("Current Price","?")
+            diff  = row.get("% vs SMA 200","?")
+            ratio = row.get("Volume Ratio","?")
+            grade = str(row.get("SMA Grade",""))[:20]
+            try:    ds = f"{float(diff):+.1f}%"
+            except: ds = "?"
+            try:    vr = f"{float(ratio):.2f}x"
+            except: vr = "?"
+            print(f"  {rank:<4} {sym:<13} {sig:<12} Rs{str(price):>8}  "
+                  f"{ds:>7}  {vr:>9}  {grade}")
+
+    print(f"\n  Open: {OUTPUT_FILE}  →  'BUY Signals' sheet")
+    print(f"{'='*65}\n")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  MAIN
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main():
+    stocks = load_stocks()
+    df     = scan_all(stocks)
+
+    if df.empty:
+        print("\nNo CAR signals found today.")
+        return
+
+    print(f"\nBuilding Excel report...")
+    build_excel(df)
+
+    print(f"Updating Google Sheets...")
+    update_google_sheets(df)
+
+    print_summary(df)
+
+
+if __name__ == "__main__":
+    main()
