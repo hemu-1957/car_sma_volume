@@ -1,4 +1,4 @@
-name: NSE Combined Scanner
+name: NSE revised Scanner
 
 on:
   schedule:
