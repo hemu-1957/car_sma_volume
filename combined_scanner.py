@@ -31,7 +31,7 @@ except Exception:
     pass
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-STOCKS_FILE   = "stocks.txt"
+STOCKS_FILE   = "stocks_test.txt"
 OUTPUT_FILE   = "NSE_Scanner_Report.xlsx"
 DELAY         = 0.8          # seconds between stocks
 MAX_RETRIES   = 3
