@@ -1,0 +1,48 @@
+name: NSE Combined Scanner
+
+on:
+  schedule:
+    # 10:30 UTC = 4:00 PM IST — runs Monday to Friday
+    - cron: "30 10 * * 1-5"
+  # Run manually anytime from GitHub Actions tab
+  workflow_dispatch:
+
+jobs:
+  nse-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install yfinance pandas openpyxl gspread google-auth requests
+
+      - name: Create output folder
+        run: mkdir -p output
+
+      - name: Run NSE Combined Scanner
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          SPREADSHEET_ID:          ${{ secrets.SPREADSHEET_ID }}
+        run: python car_screener.py
+
+      - name: Upload Excel report as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NSE_Scanner_${{ github.run_id }}
+          path: NSE_Scanner_Report.xlsx
+          retention-days: 30
+
+      - name: Print summary
+        run: |
+          echo "✅ NSE Combined Scanner complete."
+          echo "📊 Google Sheet updated with today's signals"
+          echo "📁 Excel report uploaded as artifact"
