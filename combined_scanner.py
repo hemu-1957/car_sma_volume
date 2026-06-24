@@ -39,9 +39,21 @@ except Exception:
 # ══════════════════════════════════════════════════════════════════════════════
 #  ★  CONFIG — Edit these to match your setup  ★
 # ══════════════════════════════════════════════════════════════════════════════
+
+
+"""
+#================FOR INDIA MARKET =======================
 MARKET        = "NSE"    # "NSE" for India  |  "USA" for NYSE/NASDAQ
 STOCKS_FILE   = "stocks.txt"
 OUTPUT_FILE   = "NSE_Scanner_Report.xlsx"
+#===================================== for usa ==========================
+"""
+MARKET        = "USA"    # "NSE" for India  |  "USA" for NYSE/NASDAQ
+STOCKS_FILE   = "us_stocks.txt"
+OUTPUT_FILE   = "USA_Scanner_Report.xlsx"
+#==========================================================================
+
+
 DELAY         = 0.8      # seconds between stocks (raise to 1.2 if throttled)
 MAX_RETRIES   = 3
 SMA_MAX_ABOVE = 1.10     # price must be <= SMA200 x 1.10 (10% above)
