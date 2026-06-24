@@ -1,4 +1,3 @@
-Symbol
 NVDA
 AAPL
 MSFT
