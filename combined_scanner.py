@@ -909,12 +909,15 @@ def update_google_sheets(df):
             print(f"    Formatted {n_rows-2} data rows, {n_cols} columns")
 
         # ── Create / update dated tab ─────────────────────────────────────
+        # ── Delete ALL existing sheets except first (can't delete all) ────
         tab_name = str(TODAY)
-        try:
-            old = sh.worksheet(tab_name)
-            sh.del_worksheet(old)
-        except Exception: pass
-
+        all_sheets = sh.worksheets()
+        for ws_del in all_sheets[1:]:   # keep first sheet temporarily
+            sh.del_worksheet(ws_del)
+            time.sleep(0.3)
+        # Clear the first sheet too
+        sh.worksheets()[0].clear()
+        time.sleep(0.5)
         # ── Sheet 1: BUY Signals ──────────────────────────────────────────
         print(f"  Writing 'BUY Signals' tab...")
         ws1 = sh.add_worksheet(title=f"{tab_name} BUY", rows=500, cols=35)
@@ -946,8 +949,12 @@ def update_google_sheets(df):
             except Exception: pass
             latest_ws = sh.add_worksheet(title="Latest", rows=500, cols=35)
             time.sleep(0.5)
+            from datetime import datetime
+            run_time = datetime.now().strftime("%d-%b-%Y %I:%M %p")
             write_gs_sheet(latest_ws, buy, buy_cols, DGREEN,
-                f"LATEST BUY SIGNALS | {TODAY} | BUY:{len(buy)} Watch:{len(wch)} | {MARKET}")
+                f"LATEST BUY SIGNALS | {run_time} IST | BUY:{len(buy)} Watch:{len(wch)} | {MARKET}")
+            #write_gs_sheet(latest_ws, buy, buy_cols, DGREEN,
+                #f"LATEST BUY SIGNALS | {TODAY} | BUY:{len(buy)} Watch:{len(wch)} | {MARKET}")
             print(f"  'Latest' tab updated")
         except Exception as e:
             print(f"  'Latest' tab skipped: {e}")
