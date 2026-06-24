@@ -23,7 +23,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install yfinance pandas openpyxl gspread google-auth requests
+          pip install yfinance pandas openpyxl gspread gspread-formatting google-auth requests
 
       - name: Create output folder
         run: mkdir -p output
