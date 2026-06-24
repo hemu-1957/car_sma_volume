@@ -49,8 +49,8 @@ OUTPUT_FILE   = "NSE_Scanner_Report.xlsx"
 #===================================== for usa ==========================
 """
 MARKET        = "USA"    # "NSE" for India  |  "USA" for NYSE/NASDAQ
-STOCKS_FILE   = "nasdaq100.txt"
-#STOCKS_FILE   = "sp500.txt"
+#STOCKS_FILE   = "nasdaq100.txt"
+STOCKS_FILE   = "sp500.txt"
 OUTPUT_FILE   = "NSE_Scanner_Report.xlsx"
 #==========================================================================
 
