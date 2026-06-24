@@ -41,7 +41,7 @@ except Exception:
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-"""
+
 #================FOR INDIA MARKET =======================
 MARKET        = "NSE"    # "NSE" for India  |  "USA" for NYSE/NASDAQ
 STOCKS_FILE   = "stocks.txt"
@@ -54,6 +54,7 @@ STOCKS_FILE   = "sp500.txt"
 OUTPUT_FILE   = "NSE_Scanner_Report.xlsx"
 #==========================================================================
 
+"""
 
 DELAY         = 0.8      # seconds between stocks (raise to 1.2 if throttled)
 MAX_RETRIES   = 3
