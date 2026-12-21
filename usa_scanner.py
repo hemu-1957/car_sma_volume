@@ -727,7 +727,7 @@ def update_google_sheets(df):
         scopes = ["https://spreadsheets.google.com/feeds",
                   "https://www.googleapis.com/auth/drive"]
 
-        creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
+        creds_json = os.environ.get("U_GOOGLE_CREDENTIALS_JSON")
         if creds_json:
             creds = Credentials.from_service_account_info(
                 json.loads(creds_json), scopes=scopes)
