@@ -30,7 +30,7 @@ jobs:
 
       - name: Run USA Scanner
         env:
-          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          U_GOOGLE_CREDENTIALS_JSON: ${{ secrets.U_GOOGLE_CREDENTIALS_JSON }}
           G_SPREADSHEET_ID:          ${{ secrets.G_SPREADSHEET_ID }}
         run: python usa_scanner.py
 
