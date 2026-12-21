@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  nse-scan:
+  usa-scan:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -31,7 +31,7 @@ jobs:
       - name: Run USA Scanner
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          #SPREADSHEET_ID:          ${{ secrets.SPREADSHEET_ID }}
+          G_SPREADSHEET_ID:          ${{ secrets.G_SPREADSHEET_ID }}
         run: python usa_scanner.py
 
       - name: Upload Excel report as artifact
