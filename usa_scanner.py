@@ -60,7 +60,7 @@ MAX_RETRIES   = 3
 SMA_MAX_ABOVE = 1.10     # price must be <= SMA200 x 1.10 (10% above)
 
 # Google Sheets (leave blank to skip — or set via GitHub Secrets)
-SPREADSHEET_ID = "1_nK612rE_HZMv3W2H5W12l-dDAnGMRMfb3HX892iQbM"
+G_SPREADSHEET_ID = ""
 GOOGLE_CREDS   = "google_credentials.json"
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -713,8 +713,8 @@ def update_google_sheets(df):
     Write scan results to Google Sheets with full colour formatting
     — ditto to Excel: same colours, fonts, multiple tabs, freeze rows.
     """
-    #sheet_id = os.environ.get("SPREADSHEET_ID") or SPREADSHEET_ID
-    sheet_id = SPREADSHEET_ID
+    sheet_id = os.environ.get("G_SPREADSHEET_ID") or G_SPREADSHEET_ID
+  
 
     if not sheet_id:
         print("  Google Sheets: SPREADSHEET_ID not set — skipping")
