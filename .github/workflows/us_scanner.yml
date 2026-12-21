@@ -31,7 +31,7 @@ jobs:
       - name: Run USA Scanner
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          SPREADSHEET_ID:          ${{ secrets.SPREADSHEET_ID }}
+          #SPREADSHEET_ID:          ${{ secrets.SPREADSHEET_ID }}
         run: python usa_scanner.py
 
       - name: Upload Excel report as artifact
