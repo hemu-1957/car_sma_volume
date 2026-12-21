@@ -44,8 +44,8 @@ except Exception:
 
 #================FOR INDIA MARKET =======================
 MARKET        = "NSE"    # "NSE" for India  |  "USA" for NYSE/NASDAQ
-STOCKS_FILE   = "stocks.txt"
-#STOCKS_FILE   = "st_test.txt"
+#STOCKS_FILE   = "stocks.txt"
+STOCKS_FILE   = "st_test.txt"
 OUTPUT_FILE   = "NSE_Scanner_Report.xlsx"
 #===================================== for usa ==========================
 """
