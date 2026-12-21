@@ -715,7 +715,7 @@ def update_google_sheets(df):
     """
     #sheet_id = os.environ.get("SPREADSHEET_ID") or SPREADSHEET_ID
     sheet_id = SPREADSHEET_ID
-    if not sheet_id:
+
     if not sheet_id:
         print("  Google Sheets: SPREADSHEET_ID not set — skipping")
         return
