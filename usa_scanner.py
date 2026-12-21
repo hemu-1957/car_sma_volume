@@ -1,5 +1,5 @@
 """
-NSE / NYSE / NASDAQ Combined Stock Scanner
+NYSE / NASDAQ Combined Stock Scanner
 ==========================================
 CAR Signal → SMA Filter → Volume Filter — all in ONE script
 
@@ -713,7 +713,9 @@ def update_google_sheets(df):
     Write scan results to Google Sheets with full colour formatting
     — ditto to Excel: same colours, fonts, multiple tabs, freeze rows.
     """
-    sheet_id = os.environ.get("SPREADSHEET_ID") or SPREADSHEET_ID
+    #sheet_id = os.environ.get("SPREADSHEET_ID") or SPREADSHEET_ID
+    sheet_id = SPREADSHEET_ID
+    if not sheet_id:
     if not sheet_id:
         print("  Google Sheets: SPREADSHEET_ID not set — skipping")
         return
